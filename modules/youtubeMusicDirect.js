@@ -703,7 +703,9 @@ return {
     version: '5.5',
     hosts: ['music.youtube.com'],
     labels: ['YT Music', 'Audio', 'Download', 'Direct'],
-    description: 'YouTube Music search with fresh direct audio playback and download support.',
+    description: 'Sources from YouTube Music: full-length songs and music videos, streamed and downloaded directly.',
+
+    supportsVideo: true,
 
     noStreamCache: true,
 
