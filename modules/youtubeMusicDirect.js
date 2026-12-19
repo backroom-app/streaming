@@ -81,6 +81,9 @@ const QUALITY_OPTIONS = [
     { label: 'Best Available', value: QUALITY.LOSSLESS },
 ];
 
+const SEARCH_PARAMS_SONG = 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D';
+const SEARCH_PARAMS_VIDEO = 'EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D';
+
 function parseDuration(text) {
     if (!text) return 0;
     const parts = text.split(':').map(Number);
@@ -113,19 +116,21 @@ function parseInfoRuns(runs) {
 
     if (current) parts.push(current.trim());
 
+    let durationText = '';
     while (parts.length > 1 && /^\d+:\d{2}(:\d{2})?$/.test(parts[parts.length - 1])) {
-        parts.pop();
+        durationText = parts.pop();
     }
 
+    const details = parts.filter(part => !/^\d[\d.,]*[KMB]? (views|watching)$/i.test(part));
     const typeLabels = ['Song', 'Video', 'EP', 'Single', 'Podcast'];
     let idx = 0;
     let type = 'Song';
-    if (parts.length > 1 && typeLabels.includes(parts[0])) {
-        type = parts[0];
+    if (details.length > 1 && typeLabels.includes(details[0])) {
+        type = details[0];
         idx = 1;
     }
 
-    return { artist: parts[idx] || '', album: parts[idx + 1] || '', type };
+    return { artist: details[idx] || '', album: details[idx + 1] || '', type, duration: parseDuration(durationText) };
 }
 
 function isVisitorDataFresh() {
@@ -190,7 +195,8 @@ function getTitle(renderer) {
         ?.text?.runs?.map(t => t.text).join('') || '';
 }
 
-async function searchTracks(query, limit = 20) {
+async function searchTracks(query, limit = 20, context) {
+    const wantsVideo = !!context?.video;
     const headers = {
         'Content-Type': 'application/json',
         'Origin': YTM_BASE,
@@ -204,7 +210,7 @@ async function searchTracks(query, limit = 20) {
         body: JSON.stringify({
             context: { client: WEB_REMIX_CONTEXT },
             query,
-            params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
+            params: wantsVideo ? SEARCH_PARAMS_VIDEO : SEARCH_PARAMS_SONG,
         }),
     });
 
@@ -252,8 +258,9 @@ async function searchTracks(query, limit = 20) {
                 title: getTitle(renderer),
                 artist: info.artist,
                 album: info.album,
-                duration: parseDuration(durationText),
+                duration: parseDuration(durationText) || info.duration,
                 albumCover: bestThumbnail(thumbs),
+                isVideo: wantsVideo || info.type === 'Video',
             });
 
             if (tracks.length === 1) {
@@ -391,6 +398,50 @@ function visionOSMedia(streamingData, quality) {
     return null;
 }
 
+function hlsMedia(streamingData) {
+    if (!streamingData.hlsManifestUrl) return null;
+    return {
+        url: streamingData.hlsManifestUrl,
+        mimeType: 'application/vnd.apple.mpegurl',
+        bitrate: 0,
+        isHls: true,
+    };
+}
+
+function videoFormat(streamingData) {
+    const hls = hlsMedia(streamingData);
+    if (hls) return hls;
+    const progressive = pickProgressiveFormat(streamingData);
+    if (progressive?.url) {
+        return {
+            url: progressive.url,
+            mimeType: progressive.mimeType || 'video/mp4',
+            bitrate: progressive.bitrate || 0,
+            isHls: false,
+        };
+    }
+    return null;
+}
+
+async function resolveVideoMedia(trackId) {
+    if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
+    try {
+        return await withVisionOS(trackId, QUALITY.HIGH, videoFormat);
+    } catch (e) {
+        console.log(LOG_PREFIX, 'VISIONOS video resolution failed:', e.message);
+    }
+    for (const [client, userAgent] of [[IOS_CONTEXT, IOS_USER_AGENT], [ANDROID_CONTEXT, ANDROID_USER_AGENT]]) {
+        try {
+            const streamingData = await fetchPlayerData(trackId, client, userAgent);
+            const media = videoFormat(streamingData);
+            if (media) return media;
+        } catch (e) {
+            console.log(LOG_PREFIX, 'Video fallback failed:', e.message);
+        }
+    }
+    throw new Error(LOG_PREFIX + ' No playable video format found');
+}
+
 // YouTube hands out stream URLs that stop after the first MiB (about a minute
 // of audio) unless the request carries a PO token, but logs some visitors in
 // without one and rejects others with LOGIN_REQUIRED ("Sign in to confirm
@@ -413,8 +464,9 @@ async function withVisionOS(trackId, quality, resolve) {
     throw lastError || new Error(LOG_PREFIX + ' Playback blocked');
 }
 
-async function resolvePlaybackMedia(trackId, quality) {
+async function resolvePlaybackMedia(trackId, quality, video = false) {
     if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
+    if (video) return resolveVideoMedia(trackId);
 
     try {
         return await withVisionOS(trackId, quality, streamingData => visionOSMedia(streamingData, quality));
@@ -460,8 +512,9 @@ async function resolvePlaybackMedia(trackId, quality) {
     return resolveDirectAudio(trackId, quality);
 }
 
-async function resolveDownloadMedia(trackId, quality) {
+async function resolveDownloadMedia(trackId, quality, video = false) {
     if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
+    if (video) return resolveVideoMedia(trackId);
 
     try {
         return await withVisionOS(trackId, quality, streamingData => visionOSMedia(streamingData, quality));
@@ -514,7 +567,7 @@ function prewarmPlaybackMedia(tracks) {
 
     Promise.allSettled(
         items.map(track =>
-            resolvePlaybackMedia(track.id, QUALITY.HIGH)
+            resolvePlaybackMedia(track.id, QUALITY.HIGH, !!track.isVideo)
                 .catch(e => {
                     console.log(LOG_PREFIX, 'prewarm failed:', track.id, e.message);
                 })
@@ -525,7 +578,7 @@ function prewarmPlaybackMedia(tracks) {
 async function getTrackStreamUrl(trackId, preferredQuality, context) {
     const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
     if (context?.fresh) forgetVisitor();
-    const media = await resolvePlaybackMedia(trackId, quality);
+    const media = await resolvePlaybackMedia(trackId, quality, !!context?.video);
 
     // Prewarm the next few tracks from the last search so skipping stays instant
     const idx = lastSearchedTracks.findIndex(t => t.id === trackId);
@@ -548,7 +601,7 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
     const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
     if (context?.fresh) forgetVisitor();
-    const media = await resolveDownloadMedia(trackId, quality);
+    const media = await resolveDownloadMedia(trackId, quality, !!context?.video);
 
     return {
         downloadUrl: media.url,
@@ -647,7 +700,7 @@ return {
     id: 'youtube-music-direct',
     name: 'YouTube Music Direct',
     author: 'nvmindl',
-    version: '5.4',
+    version: '5.5',
     hosts: ['music.youtube.com'],
     labels: ['YT Music', 'Audio', 'Download', 'Direct'],
     description: 'YouTube Music search with fresh direct audio playback and download support.',
