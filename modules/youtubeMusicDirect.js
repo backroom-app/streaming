@@ -12,12 +12,9 @@ const YTM_BASE = 'https://music.youtube.com';
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
 
 const VISITOR_DATA_TTL_MS = 20 * 60 * 1000;
-const MEDIA_CACHE_TTL_MS = 45 * 60 * 1000;
 const PREFETCH_LIMIT = 0;
 let cachedVisitorData = null;
 let cachedVisitorDataAt = 0;
-const mediaCache = {};
-const mediaInflight = {};
 let lastSearchedTracks = [];
 
 const WEB_REMIX_CONTEXT = {
@@ -135,45 +132,9 @@ function isVisitorDataFresh() {
     return cachedVisitorData && (Date.now() - cachedVisitorDataAt) < VISITOR_DATA_TTL_MS;
 }
 
-function cacheKey(kind, trackId, quality) {
-    return kind + ':' + trackId + ':' + (quality || '');
-}
-
-function mediaExpiresAt(url) {
-    const match = String(url || '').match(/[?&]expire=(\d+)/);
-    const defaultExpiry = Date.now() + MEDIA_CACHE_TTL_MS;
-    if (!match) return defaultExpiry;
-
-    const urlExpiry = Number(match[1]) * 1000 - 60 * 1000;
-    return Math.min(defaultExpiry, urlExpiry);
-}
-
-function getCachedMedia(key) {
-    const cached = mediaCache[key];
-    if (!cached) return null;
-    if (cached.expiresAt > Date.now()) return cached.media;
-    delete mediaCache[key];
-    return null;
-}
-
-async function resolveCachedMedia(key, resolver) {
-    const cached = getCachedMedia(key);
-    if (cached) return cached;
-    if (mediaInflight[key]) return mediaInflight[key];
-
-    mediaInflight[key] = resolver()
-        .then(media => {
-            mediaCache[key] = {
-                media,
-                expiresAt: mediaExpiresAt(media.url),
-            };
-            return media;
-        })
-        .finally(() => {
-            delete mediaInflight[key];
-        });
-
-    return mediaInflight[key];
+function forgetVisitor() {
+    cachedVisitorData = null;
+    cachedVisitorDataAt = 0;
 }
 
 async function getVisitorData() {
@@ -542,27 +503,10 @@ async function resolveDownloadMedia(trackId, quality) {
     return resolveDirectAudio(trackId, quality);
 }
 
-function resolveCachedPlaybackMedia(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('playback', trackId, quality),
-        () => resolvePlaybackMedia(trackId, quality)
-    );
-}
-
-function resolveCachedDownloadMedia(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('download_media', trackId, quality),
-        () => resolveDownloadMedia(trackId, quality)
-    );
-}
-
-function resolveCachedDirectAudio(trackId, quality) {
-    return resolveCachedMedia(
-        cacheKey('download', trackId, quality),
-        () => resolveDirectAudio(trackId, quality)
-    );
-}
-
+// Media URLs are never cached here: some visitors and edges hand out URLs that
+// stop after the first MiB, and the app is the only side that can check a URL
+// serves the whole file. A retry with context.fresh asks again with a new
+// visitor ID instead of returning the same capped URL.
 function prewarmPlaybackMedia(tracks) {
     const items = (tracks || [])
         .slice(0, PREFETCH_LIMIT)
@@ -570,7 +514,7 @@ function prewarmPlaybackMedia(tracks) {
 
     Promise.allSettled(
         items.map(track =>
-            resolveCachedPlaybackMedia(track.id, QUALITY.HIGH)
+            resolvePlaybackMedia(track.id, QUALITY.HIGH)
                 .catch(e => {
                     console.log(LOG_PREFIX, 'prewarm failed:', track.id, e.message);
                 })
@@ -580,7 +524,8 @@ function prewarmPlaybackMedia(tracks) {
 
 async function getTrackStreamUrl(trackId, preferredQuality, context) {
     const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
-    const media = await resolveCachedPlaybackMedia(trackId, quality);
+    if (context?.fresh) forgetVisitor();
+    const media = await resolvePlaybackMedia(trackId, quality);
 
     // Prewarm the next few tracks from the last search so skipping stays instant
     const idx = lastSearchedTracks.findIndex(t => t.id === trackId);
@@ -602,7 +547,8 @@ async function getTrackStreamUrl(trackId, preferredQuality, context) {
 
 async function getTrackDownloadUrl(trackId, preferredQuality, context) {
     const quality = context?.settings?.quality?.value || preferredQuality || QUALITY.HIGH;
-    const media = await resolveCachedDownloadMedia(trackId, quality);
+    if (context?.fresh) forgetVisitor();
+    const media = await resolveDownloadMedia(trackId, quality);
 
     return {
         downloadUrl: media.url,
@@ -701,7 +647,7 @@ return {
     id: 'youtube-music-direct',
     name: 'YouTube Music Direct',
     author: 'nvmindl',
-    version: '5.3',
+    version: '5.4',
     hosts: ['music.youtube.com'],
     labels: ['YT Music', 'Audio', 'Download', 'Direct'],
     description: 'YouTube Music search with fresh direct audio playback and download support.',
