@@ -51,6 +51,27 @@ const ANDROID_CONTEXT = {
 const IOS_USER_AGENT = 'com.google.ios.youtube/20.22.1 (iPhone16,2; U; CPU iOS 18_5 like Mac OS X)';
 const ANDROID_USER_AGENT = 'com.google.android.youtube/20.22.36 (Linux; U; Android 15)';
 
+const VISIONOS_CONTEXT = {
+    clientName: 'VISIONOS',
+    clientVersion: '1.02',
+    deviceMake: 'Apple',
+    deviceModel: 'RealityDevice17,1',
+    osName: 'visionOS',
+    osVersion: '26.5.23O471',
+    hl: 'en',
+    gl: 'US',
+};
+
+const VISIONOS_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+
+const CLIENT_IDS = {
+    VISIONOS: '101',
+    IOS: '5',
+    ANDROID: '3',
+};
+
+const PLAYER_ATTEMPTS = 10;
+
 const QUALITY = {
     LOW: 'LOW',
     HIGH: 'HIGH',
@@ -160,7 +181,7 @@ async function getVisitorData() {
 
     try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1000);
+        const timer = setTimeout(() => controller.abort(), 5000);
         const response = await fetch(YTM_BASE + '/youtubei/v1/visitor_id?key=' + YTM_API_KEY, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -287,16 +308,24 @@ async function searchTracks(query, limit = 20) {
 }
 
 async function fetchPlayerData(trackId, baseClient, userAgent) {
-    const visitorData = await getVisitorData();
+    if (!isVisitorDataFresh()) await getVisitorData();
+    const visitorData = cachedVisitorData;
     const client = Object.assign({}, baseClient);
     if (visitorData) client.visitorData = visitorData;
 
+    const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': userAgent,
+    };
+    if (CLIENT_IDS[baseClient.clientName]) {
+        headers['X-Youtube-Client-Name'] = CLIENT_IDS[baseClient.clientName];
+        headers['X-Youtube-Client-Version'] = baseClient.clientVersion;
+    }
+    if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+
     const response = await fetch(YTM_BASE + '/youtubei/v1/player?prettyPrint=false&key=' + YTM_API_KEY, {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'User-Agent': userAgent,
-        },
+        headers: headers,
         body: JSON.stringify({
             context: { client },
             videoId: trackId,
@@ -316,7 +345,10 @@ async function fetchPlayerData(trackId, baseClient, userAgent) {
     if (status !== 'OK') {
         cachedVisitorData = null;
         cachedVisitorDataAt = 0;
-        throw new Error(LOG_PREFIX + ' Playback blocked: ' + (data?.playabilityStatus?.reason || status || 'unknown'));
+        const reason = data?.playabilityStatus?.reason || status || 'unknown';
+        const error = new Error(LOG_PREFIX + ' Playback blocked: ' + reason);
+        error.visitorRejected = status === 'LOGIN_REQUIRED' || /not a bot|sign in/i.test(String(reason));
+        throw error;
     }
 
     return data.streamingData || {};
@@ -374,30 +406,62 @@ async function resolveDirectAudio(trackId, quality) {
     throw new Error(LOG_PREFIX + ' No playable audio format found');
 }
 
+function visionOSMedia(streamingData, quality) {
+    const picked = pickAudioFormat(streamingData, quality);
+
+    if (picked?.url) {
+        return {
+            url: picked.url,
+            mimeType: picked.mimeType || 'audio/mp4',
+            bitrate: picked.bitrate || 0,
+            isHls: false,
+        };
+    }
+
+    if (streamingData.hlsManifestUrl) {
+        return {
+            url: streamingData.hlsManifestUrl,
+            mimeType: 'application/vnd.apple.mpegurl',
+            bitrate: 0,
+            isHls: true,
+        };
+    }
+
+    return null;
+}
+
+// YouTube hands out stream URLs that stop after the first MiB (about a minute
+// of audio) unless the request carries a PO token, but logs some visitors in
+// without one and rejects others with LOGIN_REQUIRED ("Sign in to confirm
+// you're not a bot"). A fresh visitor ID usually passes, so ask again with a
+// new one a few times before giving up.
+async function withVisionOS(trackId, quality, resolve) {
+    let lastError = null;
+    for (let attempt = 0; attempt < PLAYER_ATTEMPTS; attempt++) {
+        try {
+            const streamingData = await fetchPlayerData(trackId, VISIONOS_CONTEXT, VISIONOS_USER_AGENT);
+            const media = resolve(streamingData);
+            if (media) return media;
+            lastError = new Error(LOG_PREFIX + ' No playable audio format found');
+            break;
+        } catch (e) {
+            lastError = e;
+            if (!e.visitorRejected) break;
+        }
+    }
+    throw lastError || new Error(LOG_PREFIX + ' Playback blocked');
+}
+
 async function resolvePlaybackMedia(trackId, quality) {
     if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
 
-    // 1. Try iOS HLS first for instant playback start
     try {
-        const streamingData = await fetchPlayerData(trackId, IOS_CONTEXT, IOS_USER_AGENT);
-        if (streamingData.hlsManifestUrl) {
-            return {
-                url: streamingData.hlsManifestUrl,
-                mimeType: 'application/vnd.apple.mpegurl',
-                bitrate: 0,
-                isHls: true,
-            };
-        }
+        return await withVisionOS(trackId, quality, streamingData => visionOSMedia(streamingData, quality));
     } catch (e) {
-        console.log(LOG_PREFIX, 'iOS playback resolution failed:', e.message);
+        console.log(LOG_PREFIX, 'VISIONOS playback resolution failed:', e.message);
     }
 
-    // 2. Audio-only adaptive AAC. Tried before the muxed progressive track,
-    //    because the progressive track's audio is a small slice of a file that
-    //    is otherwise video, and because this is the only branch that honours
-    //    the quality setting at all. Measured on "Instant Crush": audio-only
-    //    AAC-LC at 129 kbps, versus 142 kbps *total* for the muxed container
-    //    (video included, audio inside it ~96 kbps).
+    // Fallback: Android audio-only adaptive AAC.
     const streamingData = await fetchPlayerData(trackId, ANDROID_CONTEXT, ANDROID_USER_AGENT);
     const picked = pickAudioFormat(streamingData, quality);
 
@@ -438,7 +502,12 @@ async function resolvePlaybackMedia(trackId, quality) {
 async function resolveDownloadMedia(trackId, quality) {
     if (!trackId) throw new Error(LOG_PREFIX + ' Missing trackId');
 
-    // Downloads must use progressive MP4 to get a single file (not HLS playlist chunks)
+    try {
+        return await withVisionOS(trackId, quality, streamingData => visionOSMedia(streamingData, quality));
+    } catch (e) {
+        console.log(LOG_PREFIX, 'VISIONOS download resolution failed:', e.message);
+    }
+
     const streamingData = await fetchPlayerData(trackId, ANDROID_CONTEXT, ANDROID_USER_AGENT);
     const progressive = pickProgressiveFormat(streamingData);
 
@@ -539,7 +608,7 @@ async function getTrackDownloadUrl(trackId, preferredQuality, context) {
         downloadUrl: media.url,
         streamUrl: media.url,
         mimeType: media.mimeType,
-        fileName: trackId + (media.isHls ? '.m3u8' : '.mp4'),
+        fileName: trackId + (media.isHls ? '.m3u8' : '.m4a'),
         track: {
             id: trackId,
             audioQuality: quality,
@@ -632,7 +701,7 @@ return {
     id: 'youtube-music-direct',
     name: 'YouTube Music Direct',
     author: 'nvmindl',
-    version: '5.2',
+    version: '5.3',
     hosts: ['music.youtube.com'],
     labels: ['YT Music', 'Audio', 'Download', 'Direct'],
     description: 'YouTube Music search with fresh direct audio playback and download support.',
